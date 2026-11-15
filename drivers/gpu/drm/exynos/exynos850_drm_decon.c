@@ -11,6 +11,7 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
@@ -316,6 +317,17 @@ static void decon850_win_set_blend(struct decon850_context *ctx,
 	if (!state->fb->format->has_alpha)
 		mode = DRM_MODE_BLEND_PIXEL_NONE;
 
+	/*
+	 * Nothing but the black background sits below the primary window, so
+	 * never blend it. Compositors may render the primary plane into an
+	 * ARGB buffer whose alpha is not meant to make the frame transparent.
+	 */
+	if (win == 0) {
+		mode = DRM_MODE_BLEND_PIXEL_NONE;
+		alpha = 0xff;
+		plane_alpha = false;
+	}
+
 	if (plane_alpha) {
 		alpha0 = alpha;
 		alpha1 = 0;
@@ -377,6 +389,27 @@ static void decon850_update_plane(struct exynos_drm_crtc *crtc,
 				    "buffer at %pad is outside the 32-bit range of IDMA\n",
 				    &dma_addr);
 		return;
+	}
+
+	{
+		/* Log the first buffer and format changes of every window */
+		static dma_addr_t last_addr[DECON_WINDOWS_NR];
+		static u32 last_fmt[DECON_WINDOWS_NR];
+		static unsigned int nr_logged;
+
+		if (nr_logged < 64 && (last_addr[win] != dma_addr ||
+				       last_fmt[win] != fb->format->format)) {
+			last_addr[win] = dma_addr;
+			last_fmt[win] = fb->format->format;
+			nr_logged++;
+			dev_info(ctx->dev,
+				 "win%u: buffer %pad pitch %u format %p4cc src %ux%u+%u+%u crtc %ux%u+%u+%u blend %u alpha %u\n",
+				 win, &dma_addr, fb->pitches[0],
+				 &fb->format->format, state->src.w, state->src.h,
+				 state->src.x, state->src.y, state->crtc.w,
+				 state->crtc.h, state->crtc.x, state->crtc.y,
+				 state->base.pixel_blend_mode, state->base.alpha);
+		}
 	}
 
 	/* IDMA: full buffer size, crop offset and size, all in pixels */
@@ -736,6 +769,17 @@ static int decon850_probe(struct platform_device *pdev)
 
 	ctx->dev = dev;
 	spin_lock_init(&ctx->lock);
+
+	/*
+	 * The vendor DPU IOMMU domain only hands out IOVAs in
+	 * [0x10000000, 0xffff0000). The IOVA allocator works top down from the
+	 * DMA mask, so with a 32-bit mask the first scanout buffer ends exactly
+	 * at the 4 GiB boundary, which the DECON/IDMA cannot cope with. Keep
+	 * every buffer below 2 GiB.
+	 */
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(31));
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set the DMA mask\n");
 
 	ctx->regs = devm_platform_ioremap_resource_byname(pdev, "decon");
 	if (IS_ERR(ctx->regs))
